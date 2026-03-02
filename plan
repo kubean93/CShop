@@ -1,0 +1,270 @@
+1. Cấu trúc thư mục (phân tầng)
+
+Áp dụng Clean Architecture / Layered điển hình trong Go:
+
+cshop/
+├── cmd/
+│   └── server/
+│       └── main.go              # Entrypoint, load config, khởi chạy HTTP
+├── internal/
+│   ├── config/
+│   │   └── config.go            # Load env (DB, JWT secret, port)
+│   ├── domain/
+│   │   ├── user.go
+│   │   ├── role.go
+│   │   ├── permission.go
+│   │   └── token.go             # JWT claims / blacklist nếu cần
+│   ├── repository/
+│   │   ├── user_repo.go         # Interface + MySQL impl
+│   │   ├── role_repo.go
+│   │   └── permission_repo.go
+│   ├── usecase/
+│   │   ├── auth_usecase.go      # Login, Logout, ValidateToken
+│   │   └── user_usecase.go     # (optional) CRUD user
+│   ├── delivery/
+│   │   ├── http/
+│   │   │   ├── router.go        # Gin engine, nhóm route
+│   │   │   ├── middleware/
+│   │   │   │   ├── auth.go      # JWT middleware
+│   │   │   │   └── rbac.go      # Kiểm tra permission theo endpoint
+│   │   │   └── handler/
+│   │   │       ├── auth_handler.go
+│   │   │       └── user_handler.go
+│   │   └── dto/
+│   │       └── request_response.go
+│   └── database/
+│       └── mysql.go             # Kết nối MySQL (GORM hoặc database/sql)
+├── pkg/
+│   ├── jwt/
+│   │   └── jwt.go               # Generate / Parse JWT
+│   └── response/
+│       └── response.go          # JSON response thống nhất
+├── migrations/                  # (optional) SQL migrations
+├── go.mod
+├── go.sum
+├── .env.example
+└── README.md
+
+
+
+
+
+cmd/server: chỉ khởi tạo config, DB, inject repository → usecase → delivery và chạy server.
+
+
+
+internal: code private của ứng dụng; các package bên ngoài không import.
+
+
+
+domain: entity thuần (struct), không phụ thuộc DB hay HTTP.
+
+
+
+repository: interface + implementation truy cập MySQL (User, Role, Permission).
+
+
+
+usecase: business logic (login, logout, kiểm tra quyền).
+
+
+
+delivery/http: Gin router, middleware (JWT, RBAC), handler và DTO.
+
+
+
+pkg: code dùng lại được (JWT, response helper).
+
+
+
+2. Kết nối cơ sở dữ liệu (MySQL)
+
+
+
+
+
+Driver: github.com/go-sql-driver/mysql với database/sql, hoặc GORM gorm.io/gorm + gorm.io/driver/mysql (khuyến nghị để có model, migration đơn giản và quan hệ User–Role–Permission).
+
+
+
+Config: đọc từ biến môi trường (hoặc file .env): DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME.
+
+
+
+Vị trí: trong internal/database/mysql.go khởi tạo connection (và GORM nếu dùng), trả về instance để inject vào repository. main.go gọi một lần khi khởi động.
+
+Ví dụ biến môi trường:
+
+
+
+
+
+DB_DSN hoặc tách: DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME
+
+
+
+JWT_SECRET, JWT_EXPIRE_HOURS, HTTP_PORT
+
+
+
+3. Mô hình phân quyền (User, Role, Permission) và RBAC theo endpoint
+
+
+
+
+
+Bảng (ví dụ với GORM):
+
+
+
+
+
+users: id, username, email, password_hash, created_at, updated_at.
+
+
+
+roles: id, name, description, created_at, updated_at.
+
+
+
+permissions: id, code (ví dụ user.create, order.read), description, created_at, updated_at.
+
+
+
+user_roles: user_id, role_id (many-to-many).
+
+
+
+role_permissions: role_id, permission_id (many-to-many).
+
+
+
+Ánh xạ endpoint → permission: mỗi route được gán một (hoặc vài) permission code. Ví dụ:
+
+
+
+
+
+POST /api/v1/users → user.create
+
+
+
+GET /api/v1/users → user.list
+
+
+
+GET /api/v1/orders → order.read
+
+
+
+Middleware RBAC (trong delivery/http/middleware/rbac.go):
+
+
+
+
+
+Sau middleware JWT, đã có user_id (và có thể load roles/permissions của user).
+
+
+
+Đọc permission code yêu cầu cho route hiện tại (từ map route → permission hoặc metadata).
+
+
+
+Kiểm tra user có permission đó không (qua role). Nếu không → 403.
+
+Luồng: Request → Gin → Auth middleware (JWT) → RBAC middleware (permission) → Handler.
+
+
+
+4. API Login (JWT) và Logout
+
+
+
+
+
+Login POST /api/v1/auth/login:
+
+
+
+
+
+Body: username (hoặc email) + password.
+
+
+
+Usecase: tìm user, so sánh password (bcrypt), nếu đúng → tạo JWT (pkg/jwt), trả về access token (và optional refresh token nếu bạn mở rộng sau).
+
+
+
+Response: { "access_token": "...", "expires_in": 3600, "token_type": "Bearer" } (và có thể kèm thông tin user).
+
+
+
+JWT: dùng thư viện github.com/golang-jwt/jwt/v5. Payload gợi ý: user_id, username, exp, iat. Sign bằng JWT_SECRET từ config.
+
+
+
+Logout POST /api/v1/auth/logout:
+
+
+
+
+
+Cách 1 (đơn giản): client xóa token; server không lưu trạng thái. Có thể vẫn trả 200 OK và ghi log.
+
+
+
+Cách 2 (vô hiệu hóa ngay): blacklist token sau khi logout (lưu JTI hoặc token vào Redis/DB với TTL = thời gian còn hiệu lực). Middleware JWT sau khi parse kiểm tra token không nằm trong blacklist.
+
+Trong plan này ưu tiên cách 1 để đơn giản; nếu sau này cần “logout ngay lập tức” thì thêm bước blacklist (Redis/DB) và bước kiểm tra trong middleware.
+
+
+
+
+
+Middleware Auth (delivery/http/middleware/auth.go): đọc Authorization: Bearer <token>, parse JWT, set user_id (và nếu cần roles) vào context để handler và RBAC dùng.
+
+
+
+5. Thứ tự triển khai gợi ý
+
+
+
+
+
+Khởi tạo dự án: go mod init cshop, thêm dependency (Gin, GORM/MySQL driver, JWT, bcrypt, godotenv hoặc tương đương).
+
+
+
+Config: internal/config đọc env.
+
+
+
+Domain: định nghĩa struct User, Role, Permission (và bảng trung gian nếu dùng GORM).
+
+
+
+Database: internal/database/mysql.go kết nối MySQL, auto migrate (GORM) hoặc chạy migration SQL.
+
+
+
+Repository: implement repository User, Role, Permission (và quan hệ) trong internal/repository.
+
+
+
+pkg/jwt: generate/parse token; pkg/response: trả JSON thống nhất.
+
+
+
+Auth usecase: login (hash so sánh), tạo JWT; logout (nếu dùng blacklist thì thêm bước sau).
+
+
+
+Delivery HTTP: router Gin, middleware JWT, middleware RBAC (map route → permission), handler login/logout.
+
+
+
+cmd/server/main.go: wire config → DB → repo → usecase → handler, chạy server.
+
+Sau khi hoàn thành, bạn có nền: cấu trúc phân tầng, kết nối MySQL, phân quyền theo endpoint, và API login/logout với JWT. Có thể mở rộng thêm refresh token, quản lý user/role trong admin, hoặc blacklist token cho logout chặt chẽ hơn.
