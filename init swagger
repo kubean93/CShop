@@ -1,0 +1,179 @@
+Kế hoạch: Tích hợp Swagger để theo dõi API
+
+Công cụ dùng
+
+
+
+
+
+swaggo/swag: sinh spec OpenAPI (Swagger) từ comment trong code.
+
+
+
+swaggo/gin-swagger + swaggo/files: serve Swagger UI trong Gin.
+
+Các endpoint hiện có cần document: GET /health, POST /api/v1/auth/login, POST /api/v1/auth/logout, GET /api/v1/users, POST /api/v1/users, GET /api/v1/users/:id.
+
+
+
+1. Thêm dependency
+
+Trong [go.mod](d:\workspaces\go lang\cshop\go.mod) thêm (sau đó chạy go mod tidy):
+
+
+
+
+
+github.com/swaggo/swag/cmd/swag (CLI, thường dùng go install nên có thể chỉ cần trong require nếu generate trong project)
+
+
+
+github.com/swaggo/gin-swagger
+
+
+
+github.com/swaggo/files
+
+Phiên bản tương thích Go 1.21: gin-swagger v1.x, files v1.x, swag v1.x.
+
+
+
+2. Khai báo API tổng quan (main package)
+
+Trong [cmd/server/main.go](d:\workspaces\go lang\cshop\cmd\server\main.go), thêm block comment ở đầu file (trước package main) theo chuẩn swag:
+
+// @title           cshop API
+// @version         1.0
+// @description     API cshop với auth JWT và RBAC.
+// @host            localhost:8080
+// @BasePath        /
+// @securityDefinitions.apikey BearerAuth
+// @in header
+// @name Authorization
+
+Phần @securityDefinitions.apikey dùng để Swagger UI có nút “Authorize” nhập Bearer token cho các route cần JWT.
+
+
+
+3. Thêm comment Swagger cho từng handler
+
+Thêm comment dạng // ... @Summary ... @Router ... ngay trên từng handler function. Swag đọc comment của function được gán trực tiếp vào route (trong cùng package với nơi đăng ký route thì cần route đăng ký handler từ package đó; với cấu trúc hiện tại handler nằm ở package khác nên có hai hướng).
+
+Cách thường dùng với Gin + swag: Khai báo comment trên handler trong package [internal/delivery/http/handler](d:\workspaces\go lang\cshop\internal\delivery\http\handler). Khi chạy swag init cần trỏ vào thư mục chứa main (vd: cmd/server) và quét cả các package con (parse path bao gồm internal/...). Hoặc đặt tất cả doc vào một file trong cmd/server (vd. docs.go hoặc main.go) và dùng // @Router khớp với route thực tế.
+
+Khuyến nghị: Tạo file riêng [cmd/server/docs.go](d:\workspaces\go lang\cshop\cmd\server\docs.go) (hoặc tên tương tự) chứa chỉ comment cho Swagger (không cần logic), hoặc khai báo trực tiếp trong main.go cho từng route. Ví dụ cho login:
+
+// Login godoc
+// @Summary      Đăng nhập
+// @Description  Trả về access_token khi username/password đúng. Có thể dùng username hoặc email.
+// @Tags         auth
+// @Accept       json
+// @Produce      json
+// @Param        body body dto.LoginRequest true "Username or Email + Password"
+// @Success      200 {object} map[string]interface{}
+// @Failure      400,401 {object} response.Body
+// @Router       /api/v1/auth/login [post]
+
+Vì handler thực tế nằm ở package khác, khi dùng swag init từ cmd/server cần đảm bảo struct request/response được parse được. Có thể dùng type trong package dto và response (hoặc định nghĩa lại model trong comment). Các route cần doc tương tự: logout (cần security BearerAuth), list users, create user, get user by id.
+
+Tương tự thêm cho: Logout, List users, Create user, GetByID user. Route cần JWT: thêm @Security BearerAuth trong comment.
+
+
+
+4. Generate docs (swag init)
+
+Cài CLI (một lần):
+
+go install github.com/swaggo/swag/cmd/swag@latest
+
+Trong thư mục gốc project:
+
+swag init -g cmd/server/main.go -o cmd/server/docs --parseDependency --parseInternal
+
+
+
+
+
+-g: file chứa main + general API info.
+
+
+
+-o cmd/server/docs: thư mục output (sẽ tạo docs/docs.go, docs/swagger.json, docs/swagger.yaml).
+
+
+
+--parseDependency: parse cả package dependency (để nhận struct từ dto, response).
+
+
+
+--parseInternal: parse package internal/....
+
+Sau khi generate, commit cmd/server/docs/ (docs.go, swagger.json, swagger.yaml) vào git.
+
+
+
+5. Đăng ký route Swagger UI trong Gin
+
+Trong [internal/delivery/http/router.go](d:\workspaces\go lang\cshop\internal\delivery\http\router.go):
+
+
+
+
+
+Import generated docs và gin-swagger:
+
+
+
+
+
+_ "cshop/cmd/server/docs" (để side-effect đăng ký spec).
+
+
+
+ginSwagger "github.com/swaggo/gin-swagger", "github.com/swaggo/files".
+
+
+
+Thêm route (ví dụ):
+
+engine.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+
+Nên đặt route này sau engine.Use(middleware.Language()) (hoặc không cần Language cho Swagger UI tùy bạn). Swagger UI sẽ truy cập tại: http://localhost:8080/swagger/index.html.
+
+
+
+6. (Tùy chọn) Ẩn Swagger trên môi trường production
+
+Có thể chỉ đăng ký route /swagger/*any khi config.Env != "production", hoặc bảo vệ bằng middleware (basic auth, IP whitelist). Nếu không cần thì bỏ qua bước này.
+
+
+
+Thứ tự thực hiện gợi ý
+
+
+
+
+
+Thêm dependency (go.mod + go mod tidy).
+
+
+
+Thêm general API comment (main.go hoặc docs.go trong cmd/server).
+
+
+
+Thêm comment cho từng endpoint (cùng file hoặc file docs riêng trong cmd/server).
+
+
+
+Chạy swag init -g cmd/server/main.go -o cmd/server/docs --parseDependency --parseInternal.
+
+
+
+Trong router: import docs, thêm GET /swagger/*any với ginSwagger.WrapHandler(swaggerFiles.Handler).
+
+
+
+Chạy server, mở http://localhost:8080/swagger/index.html để kiểm tra và dùng “Try it out” / Authorize (Bearer token) cho API cần JWT.
+
+Sau bước này bạn có Swagger UI để theo dõi và gọi thử toàn bộ API; khi thay đổi route hoặc comment, chạy lại swag init để cập nhật tài liệu.
